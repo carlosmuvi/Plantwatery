@@ -42,17 +42,23 @@ bool new_update_available = false;
 
 // timezone management
 const char* ntpServer = "pool.ntp.org";
-const char* timeZone = "CET-1CEST,M3.5.0,M10.5.0/3";
+// Carlos build: America/Los_Angeles, was CET in upstream
+const char* timeZone = "PST8PDT,M3.2.0,M11.1.0";
 
 // watering time
 const int watering_hour_am = 7;       // 7 am
 const int watering_hour_pm = 19;      // 7 pm
-const int watering_time = 100 * 1000;  // in milli seconds
+// Carlos build: start at 10s for indoor pots, was 100s upstream
+const int watering_time = 10 * 1000;  // in milli seconds
 
 // *** Hardware Definitions ***
+// Carlos build: AITRIP 30-pin ESP32, USB-C, CP2102. Same pins as upstream
+// 38-pin board, just fewer unused GPIOs. Relay is a 5V 1-channel module
+// with low-level trigger: LOW = pump ON, HIGH = pump OFF. Upstream code
+// assumed a MOSFET (HIGH = on), so pump logic is inverted below.
 #define Pin_pump 33         // define esp pin for triggering pump
 #define Pin_humi_sensor 35  // define analog pin to read from humidity sensor
-#define Pin_voltage_divider 32  // define analog pin to read from voltage divider for battery voltage
+#define Pin_voltage_divider 32  // unused in USB-powered Carlos build, no battery
 #define Pin_vcc_humidity_sensor 4 // define esp pin to give vcc to the humidity sensor (only when ESP32 is awake)
 // when wifi active only ADC1 available GPIO32 - GPIO39
 
@@ -308,7 +314,7 @@ void printLocalTime() {
     localtime_r(&now, &curr_time);
     char strftime_buf[64];
     strftime(strftime_buf, sizeof(strftime_buf), "%c", &curr_time);
-    log_i("The current date/time in Zurich is: %s", strftime_buf);
+    log_i("The current date/time in Los Angeles is: %s", strftime_buf);
 }
 
 void printLastWateringTime() {
@@ -353,6 +359,7 @@ void setup() {
     delay(200); //Helps with common issue that ESP32 is not waking up after deep sleep 
     Serial.begin(115200);
     pinMode(Pin_pump, OUTPUT);
+    digitalWrite(Pin_pump, HIGH); // relay off: low-level trigger, HIGH = off
     pinMode(Pin_vcc_humidity_sensor, OUTPUT);
 
     log_i("Setup");
@@ -398,24 +405,21 @@ void setup() {
         ("SOIL_RH,site=" + sensor_location + " value=" + String(soil_hum))
             .c_str(),
         false);
-    client.publish(
-        (sensor_topic + "/BatteryVoltage").c_str(),
-        ("BatteryVoltage,site=" + sensor_location + " value=" + String(measure_battery_level())).c_str(),
-        false);
+    // Carlos build: no battery, USB powered, so no BatteryVoltage publish
     client.publish(
             (sensor_topic + "/SoftwareVS").c_str(),
             ("SoftwareVS,site=" + sensor_location + " value=" + String(sw_version)).c_str(),
             false);
-    log_i("MQTT Published Soil RH, Battery Voltage and Software Version: %d", sw_version);
+    log_i("MQTT Published Soil RH and Software Version: %d", sw_version);
     delay(100);
 
     if (isTimeToWater()) {
         if (soil_hum < hum_threshold) {
-            digitalWrite(Pin_pump, HIGH);
+            digitalWrite(Pin_pump, LOW); // relay on: low-level trigger
             log_i("the soil is too dry. water plants now for %d s",
                   watering_time / 1000);
             delay(watering_time);
-            digitalWrite(Pin_pump, LOW);
+            digitalWrite(Pin_pump, HIGH); // relay off
             setLastWateringTime();
             if (!client.connected() && WiFi.status() == WL_CONNECTED) {
                 reconnect();
