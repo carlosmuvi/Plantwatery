@@ -334,6 +334,13 @@ void setLastWateringTime() {
 
 // Reconnect to the MQTT server
 void reconnect() {
+    // Carlos build: no MQTT broker yet, placeholder server would crash
+    // on DNS lookup, so skip MQTT entirely until a real broker is set.
+    if (mqtt_server == nullptr || String(mqtt_server) == "mqttserver.local" ||
+        String(mqtt_server).length() == 0) {
+        log_i("MQTT disabled, skipping");
+        return;
+    }
     // keep track of when we started our attempt to get a wifi connection
     unsigned long startAttemptTime = millis();
     while (!client.connected() && millis() - startAttemptTime < wifi_timeout) {
