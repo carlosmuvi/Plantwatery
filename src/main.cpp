@@ -45,17 +45,19 @@ const char* ntpServer = "pool.ntp.org";
 // Carlos build: America/Los_Angeles, was CET in upstream
 const char* timeZone = "PST8PDT,M3.2.0,M11.1.0";
 
-// watering time
-const int watering_hour_am = 7;       // 7 am
-const int watering_hour_pm = 19;      // 7 pm
+// watering check: every hour, not just 7am / 7pm (Dec 10, 2026, Carlos)
+// Each wake reads the soil and waters only if dry, so hourly is safe.
+const int check_interval_seconds = 3600;  // 1 hour between checks
 // Carlos build: start at 10s for indoor pots, was 100s upstream
 const int watering_time = 10 * 1000;  // in milli seconds
 
 // *** Hardware Definitions ***
 // Carlos build: AITRIP 30-pin ESP32, USB-C, CP2102. Same pins as upstream
 // 38-pin board, just fewer unused GPIOs. Relay is a 5V 1-channel module
-// with low-level trigger: LOW = pump ON, HIGH = pump OFF. Upstream code
-// assumed a MOSFET (HIGH = on), so pump logic is inverted below.
+// with high-level trigger: HIGH = pump ON, LOW = pump OFF. Dec 10, 2026:
+// jumper must be on H. In L mode the ESP 3.3V off signal never turns the
+// 5V relay off, so the pump stayed on. Upstream code assumed a MOSFET
+// (HIGH = on), so this now matches upstream again, no inversion.
 #define Pin_pump 33         // define esp pin for triggering pump
 #define Pin_humi_sensor 35  // define analog pin to read from humidity sensor
 #define Pin_voltage_divider 32  // unused in USB-powered Carlos build, no battery
@@ -241,71 +243,24 @@ bool isTimeToWater() {
     localtime_r(&now, &curr_time);
     char strftime_buf[64];
     strftime(strftime_buf, sizeof(strftime_buf), "%c", &curr_time);
-// If the day is the same and the hour diff is smaller or equal to 1 then it should not water
-    if (curr_time.tm_mday == last_watering_time.tm_mday && 
-                (abs(curr_time.tm_hour - last_watering_time.tm_hour) <= 1)){
+// Hourly check (Dec 10, 2026): every wake is a watering check, the
+// moisture reading decides. Only skip if we already watered this hour,
+// e.g. after a reboot, so a dry sensor cannot water twice in one hour.
+    if (curr_time.tm_mday == last_watering_time.tm_mday &&
+                curr_time.tm_hour == last_watering_time.tm_hour) {
       strftime(strftime_buf, sizeof(strftime_buf), "%c", &last_watering_time);
       log_i("Just watered at %s, go back to sleep", strftime_buf);
         return false;
-    } else if (curr_time.tm_hour == watering_hour_am ||
-        curr_time.tm_hour == watering_hour_pm) {
-        log_i("It's time to water the plants");
-        return true;
-    } 
-    log_i("Don't water yet it's only %s", strftime_buf);
-    return false;
+    }
+    log_i("Hourly check at %s, time to check the soil", strftime_buf);
+    return true;
 }
 
 uint64_t setSleepTime() {
-    uint64_t sleepTimeS = 43000;  // define standard as about 12h 
-    time(&now);
-    struct tm curr_time;
-    localtime_r(&now, &curr_time);
-    char strftime_buf[64];
-    strftime(strftime_buf, sizeof(strftime_buf), "%c", &curr_time);
-    log_i("current time: %s", strftime_buf);
-    uint64_t seconds = 0;
-    if (curr_time.tm_hour >= watering_hour_am &&
-        curr_time.tm_hour < watering_hour_pm) {
-        // compute watering time in the evening
-        struct tm evening;
-        localtime_r(&now, &evening);
-        evening.tm_hour = watering_hour_pm;
-        evening.tm_min = 0;
-        evening.tm_sec = 0;
-        seconds = difftime(mktime(&evening), now);
-        log_i("%f seconds until next watering from now", (double)seconds);
-        strftime(strftime_buf, sizeof(strftime_buf), "%c", &evening);
-        log_i("Time to water in the evening: %s", strftime_buf);
-    } else if (curr_time.tm_hour >= 0 &&
-        curr_time.tm_hour < watering_hour_am) {
-        // compute watering time between midnight and morning of the same day
-        struct tm early_morning;
-        localtime_r(&now, &early_morning);
-        early_morning.tm_hour = watering_hour_am;
-        early_morning.tm_min = 0;
-        early_morning.tm_sec = 0;
-        seconds = difftime(mktime(&early_morning), now);
-        log_i("%f seconds until next watering from now", (double)seconds);
-        strftime(strftime_buf, sizeof(strftime_buf), "%c", &early_morning);
-        log_i("Time to water in the morning: %s", strftime_buf);
-    } else {
-        struct tm morning;
-        localtime_r(&now, &morning);
-        morning.tm_hour = watering_hour_am;
-        morning.tm_min = 0;
-        morning.tm_sec = 0;
-        morning.tm_mday = curr_time.tm_mday + 1;  // next day
-        seconds = difftime(mktime(&morning), now);
-        log_i("%f seconds until next watering from now", (double)seconds);
-        strftime(strftime_buf, sizeof(strftime_buf), "%c", &morning);
-        log_i("Time to water in the morning the next day: %s", strftime_buf);
-    }
- 
-    sleepTimeS = (uint64_t)seconds;
-    //sleepTimeS = (uint64_t) 300; // to debug, wake up every 5min
-    log_i("Set sleep time to %f [s]", (double)sleepTimeS);
-    return sleepTimeS;
+    // Hourly check (Dec 10, 2026): sleep 1 hour, then wake and check
+    // the soil again. No 7am / 7pm schedule any more.
+    log_i("Set sleep time to %d [s]", check_interval_seconds);
+    return (uint64_t)check_interval_seconds;
 }
 
 void printLocalTime() {
@@ -366,7 +321,7 @@ void setup() {
     delay(200); //Helps with common issue that ESP32 is not waking up after deep sleep 
     Serial.begin(115200);
     pinMode(Pin_pump, OUTPUT);
-    digitalWrite(Pin_pump, HIGH); // relay off: low-level trigger, HIGH = off
+    digitalWrite(Pin_pump, LOW); // relay off: high-level trigger, LOW = off
     pinMode(Pin_vcc_humidity_sensor, OUTPUT);
 
     log_i("Setup");
@@ -422,11 +377,11 @@ void setup() {
 
     if (isTimeToWater()) {
         if (soil_hum < hum_threshold) {
-            digitalWrite(Pin_pump, LOW); // relay on: low-level trigger
+            digitalWrite(Pin_pump, HIGH); // relay on: high-level trigger
             log_i("the soil is too dry. water plants now for %d s",
                   watering_time / 1000);
             delay(watering_time);
-            digitalWrite(Pin_pump, HIGH); // relay off
+            digitalWrite(Pin_pump, LOW); // relay off
             setLastWateringTime();
             if (!client.connected() && WiFi.status() == WL_CONNECTED) {
                 reconnect();
